@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.4.2 — 2026-12-13
+
+- Strict `.agent-hooks.yaml` validation. Unknown keys — at the top
+  level, in any section, or in a rule entry — now raise a config
+  error naming the key (with a did-you-mean hint), and every
+  list-typed field (`secrets.allow`, `secrets.extra_patterns`,
+  `monitoring.allow`, `monitoring.extra_patterns`, `skills.allow`,
+  `danger_reminder.disable`, rule `paths`) must be a list of strings.
+  Previously a typo such as `secret:` or `extra_pattern:` silently
+  dropped configuration, and `allow: '.env.*'` (a string where a list
+  belongs) was read character by character, so the `*` matched
+  everything and quietly disabled the secrets guard. Valid configs
+  are unaffected; typo'd ones now fail loudly instead of passing.
+
 ## v0.4.0 — 2026-11-21
 
 - New runtime hook/CLI `agent-danger-reminder`: an agent harness runs

@@ -33,10 +33,19 @@ A missing config file is not an error: pattern rules default to none,
 the secrets guard falls back to its built-in patterns, and the
 test-weakening and monitoring-integrity hooks use their built-ins.
 The danger reminder likewise falls back to its built-in rules.
+
+A config file that exists is validated strictly: unknown keys (at the
+top level, in any section, or in a rule entry) and list fields that
+are not lists of strings raise :class:`ConfigError`. A typo must fail
+loudly, never silently drop a rule or an allow-list entry -- the
+classic case is ``allow: '.env.*'`` (a string where a list belongs),
+which would otherwise be read character by character and match
+everything.
 """
 
 from __future__ import annotations
 
+import difflib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -107,6 +116,69 @@ def find_config(start: Path | None = None) -> Path | None:
     return None
 
 
+def _check_keys(path: Path, where: str, mapping: dict, valid: tuple[str, ...]) -> None:
+    """Reject unknown keys so a typo cannot silently drop configuration."""
+    for key in mapping:
+        if key not in valid:
+            hint = ""
+            if isinstance(key, str):
+                close = difflib.get_close_matches(key, valid, n=1)
+                if close:
+                    hint = f" (did you mean '{close[0]}'?)"
+            raise ConfigError(
+                f"{path}: unknown key '{key}' in {where}{hint}; "
+                f"valid keys are: {', '.join(valid)}"
+            )
+
+
+def _section(path: Path, raw: dict, name: str, valid: tuple[str, ...]) -> dict:
+    """Return a config section as a mapping, validating its keys."""
+    section = raw.get(name)
+    if section is None:
+        return {}
+    if not isinstance(section, dict):
+        raise ConfigError(f"{path}: '{name}' must be a mapping")
+    _check_keys(path, f"'{name}'", section, valid)
+    return section
+
+
+def _str_list(path: Path, where: str, value: object) -> list[str]:
+    """Validate a list-of-strings field.
+
+    A bare string is the dangerous case: iterating it yields single
+    characters, so ``allow: '.env.*'`` would silently allow everything.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raise ConfigError(
+            f"{path}: '{where}' must be a list of strings, got a single "
+            f"string (write ['{value}'] for one entry)"
+        )
+    if not isinstance(value, list):
+        raise ConfigError(
+            f"{path}: '{where}' must be a list of strings, "
+            f"got {type(value).__name__}"
+        )
+    for i, item in enumerate(value):
+        if not isinstance(item, str):
+            raise ConfigError(
+                f"{path}: '{where}[{i}]' must be a string, "
+                f"got {type(item).__name__}"
+            )
+    return list(value)
+
+
+def _rule_list(path: Path, where: str, value: object) -> list:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ConfigError(
+            f"{path}: '{where}' must be a list, got {type(value).__name__}"
+        )
+    return value
+
+
 def load_config(path: Path | None = None) -> Config:
     """Load the config, returning defaults when there is no config file."""
     if path is None:
@@ -122,49 +194,54 @@ def load_config(path: Path | None = None) -> Config:
         return Config()
     if not isinstance(raw, dict):
         raise ConfigError(f"{path}: top level must be a mapping, got {type(raw).__name__}")
+    _check_keys(
+        path,
+        "top level",
+        raw,
+        ("rules", "secrets", "monitoring", "skills", "danger_reminder"),
+    )
 
     rules: list[Rule] = []
-    for i, item in enumerate(raw.get("rules") or []):
+    for i, item in enumerate(_rule_list(path, "rules", raw.get("rules"))):
         if not isinstance(item, dict) or "pattern" not in item or "message" not in item:
             raise ConfigError(
                 f"{path}: rules[{i}] must have both 'pattern' and 'message' keys"
             )
+        _check_keys(path, f"rules[{i}]", item, ("pattern", "message", "paths"))
         rules.append(
             Rule(
                 pattern=str(item["pattern"]),
                 message=str(item["message"]),
-                paths=[str(p) for p in item.get("paths") or []],
+                paths=_str_list(path, f"rules[{i}].paths", item.get("paths")),
             )
         )
 
-    secrets_raw = raw.get("secrets") or {}
-    if not isinstance(secrets_raw, dict):
-        raise ConfigError(f"{path}: 'secrets' must be a mapping")
+    secrets_raw = _section(path, raw, "secrets", ("extra_patterns", "allow"))
     secrets = SecretsConfig(
-        extra_patterns=[str(p) for p in secrets_raw.get("extra_patterns") or []],
-        allow=[str(p) for p in secrets_raw.get("allow") or []],
+        extra_patterns=_str_list(
+            path, "secrets.extra_patterns", secrets_raw.get("extra_patterns")
+        ),
+        allow=_str_list(path, "secrets.allow", secrets_raw.get("allow")),
     )
 
-    monitoring_raw = raw.get("monitoring") or {}
-    if not isinstance(monitoring_raw, dict):
-        raise ConfigError(f"{path}: 'monitoring' must be a mapping")
+    monitoring_raw = _section(path, raw, "monitoring", ("extra_patterns", "allow"))
     monitoring = MonitoringConfig(
-        extra_patterns=[str(p) for p in monitoring_raw.get("extra_patterns") or []],
-        allow=[str(p) for p in monitoring_raw.get("allow") or []],
+        extra_patterns=_str_list(
+            path, "monitoring.extra_patterns", monitoring_raw.get("extra_patterns")
+        ),
+        allow=_str_list(path, "monitoring.allow", monitoring_raw.get("allow")),
     )
 
-    skills_raw = raw.get("skills") or {}
-    if not isinstance(skills_raw, dict):
-        raise ConfigError(f"{path}: 'skills' must be a mapping")
+    skills_raw = _section(path, raw, "skills", ("allow",))
     skills = SkillsConfig(
-        allow=[str(p) for p in skills_raw.get("allow") or []],
+        allow=_str_list(path, "skills.allow", skills_raw.get("allow")),
     )
 
-    danger_raw = raw.get("danger_reminder") or {}
-    if not isinstance(danger_raw, dict):
-        raise ConfigError(f"{path}: 'danger_reminder' must be a mapping")
+    danger_raw = _section(path, raw, "danger_reminder", ("rules", "disable"))
     danger_rules: list[DangerRule] = []
-    for i, item in enumerate(danger_raw.get("rules") or []):
+    for i, item in enumerate(
+        _rule_list(path, "danger_reminder.rules", danger_raw.get("rules"))
+    ):
         if not isinstance(item, dict) or not all(
             k in item for k in ("pattern", "danger", "consequence")
         ):
@@ -172,6 +249,12 @@ def load_config(path: Path | None = None) -> Config:
                 f"{path}: danger_reminder.rules[{i}] must have 'pattern', "
                 f"'danger', and 'consequence' keys"
             )
+        _check_keys(
+            path,
+            f"danger_reminder.rules[{i}]",
+            item,
+            ("pattern", "danger", "consequence", "tool", "unless"),
+        )
         danger_rules.append(
             DangerRule(
                 pattern=str(item["pattern"]),
@@ -183,7 +266,7 @@ def load_config(path: Path | None = None) -> Config:
         )
     danger_reminder = DangerReminderConfig(
         rules=danger_rules,
-        disable=[str(d) for d in danger_raw.get("disable") or []],
+        disable=_str_list(path, "danger_reminder.disable", danger_raw.get("disable")),
     )
     return Config(
         rules=rules,

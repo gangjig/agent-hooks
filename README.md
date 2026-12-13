@@ -277,7 +277,11 @@ agent-danger-reminder --format json < record.json   # {"reminders": [...]}
 
    With no `.agent-hooks.yaml` at all, the forbidden-patterns hook has no
    rules (passes), the secrets guard uses its built-in patterns, and the
-   test-weakening and monitoring-integrity hooks work as-is.
+   test-weakening and monitoring-integrity hooks work as-is. A config
+   file that exists is validated strictly: unknown keys and list fields
+   that are not lists of strings (for example `allow: '.env.*'` instead
+   of `allow: ['.env.example']`) are config errors, so a typo fails
+   loudly instead of silently dropping a rule.
 
    To also get the claim check, run the monitoring hook at the
    `commit-msg` stage (or from a plain git `commit-msg` hook as
